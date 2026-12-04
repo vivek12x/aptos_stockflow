@@ -17,11 +17,13 @@ class OutOfStock(Exception):
     pass
 
 
-async def open_pool(url=DATABASE_URL, size=10):
+async def open_pool(url=DATABASE_URL, size=int(os.environ.get("DB_POOL_SIZE", "10"))):
     pool = AsyncConnectionPool(url, min_size=1, max_size=size, open=False)
     await pool.open()
     async with pool.connection() as conn:
+        await conn.execute("SELECT pg_advisory_lock(42)")  # two replicas booting: one runs DDL at a time
         await conn.execute(SCHEMA)
+        await conn.execute("SELECT pg_advisory_unlock(42)")
     return pool
 
 

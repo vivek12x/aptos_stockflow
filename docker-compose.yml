@@ -1,0 +1,41 @@
+x-api: &api
+  build: .
+  depends_on:
+    postgres: { condition: service_healthy }
+    mock-payment: { condition: service_started }
+  environment: &api-env
+    DATABASE_URL: postgresql://aptos:aptos@postgres:5432/aptos
+    PAYMENT_URL: http://mock-payment:9000
+    HOLD_SECONDS: ${HOLD_SECONDS:-300}
+    DB_POOL_SIZE: "40"
+
+services:
+  postgres:
+    image: postgres:16
+    environment: { POSTGRES_USER: aptos, POSTGRES_PASSWORD: aptos, POSTGRES_DB: aptos }
+    command: ["postgres", "-c", "max_connections=200"]
+    ports: ["5433:5432"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "aptos"]
+      interval: 1s
+      retries: 30
+
+  mock-payment:
+    build: .
+    command: ["uvicorn", "harness.mock_payment.app:app", "--host", "0.0.0.0", "--port", "9000"]
+
+  api-1:
+    <<: *api
+    container_name: api-1
+    environment: { <<: *api-env, REPLICA_ID: api-1 }
+
+  api-2:
+    <<: *api
+    container_name: api-2
+    environment: { <<: *api-env, REPLICA_ID: api-2 }
+
+  nginx:
+    image: nginx:1.27
+    volumes: ["./nginx.conf:/etc/nginx/nginx.conf:ro"]
+    ports: ["8080:80"]
+    depends_on: [api-1, api-2]

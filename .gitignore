@@ -2,3 +2,4 @@
 __pycache__/
 *.pyc
 PLAN.md
+harness/out/
