@@ -1,0 +1,44 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      chaos:
+        description: "Also run the full kill test (about 7 minutes)"
+        type: boolean
+        default: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env: { POSTGRES_USER: aptos, POSTGRES_PASSWORD: aptos, POSTGRES_DB: aptos_test }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -r requirements.txt
+      - run: python -m pytest -q
+        env: { TEST_DATABASE_URL: "postgresql://aptos:aptos@localhost:5432/aptos_test" }
+
+  chaos:
+    if: github.event_name == 'workflow_dispatch' && inputs.chaos
+    needs: tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: python -m venv .venv && .venv/bin/pip install -r requirements.txt -r requirements-harness.txt
+      - run: docker compose up -d --build
+      - run: until curl -sf localhost:8080/health; do sleep 1; done
+      - run: MODE=hard ./harness/chaos.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: chaos-output, path: harness/out/ }

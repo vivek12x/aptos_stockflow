@@ -67,7 +67,12 @@ def bench(shards):
 
 
 def main():
-    os.system("createdb aptos_bench 2>/dev/null || /opt/homebrew/opt/postgresql@16/bin/createdb aptos_bench 2>/dev/null")
+    try:
+        psycopg.connect(URL).close()
+    except psycopg.OperationalError:  # create the bench database on the same server
+        info = psycopg.conninfo.conninfo_to_dict(URL)
+        with psycopg.connect(**{**info, "dbname": "postgres"}, autocommit=True) as c:
+            c.execute(f'CREATE DATABASE "{info["dbname"]}"')
     res = [bench(n) for n in (int(x) for x in (sys.argv[1:] or ["1", "4", "8", "16"]))]
     print(f"{UNITS} units, {CLIENTS} concurrent clients, {PROCS} processes")
     print(f"{'shards':>6} {'res/s':>8} {'p95 ms':>8}  gain")

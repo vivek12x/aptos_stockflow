@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>StockFlow live</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { font: 15px/1.4 system-ui, sans-serif; margin: 24px; color: #1d2330; background: #f6f7f9; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: #5b6475; margin-bottom: 20px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  .card { background: #fff; border: 1px solid #dfe3ea; border-radius: 8px; padding: 14px 16px; }
+  .card h2 { font-size: 13px; font-weight: 600; color: #5b6475; margin: 0 0 8px; text-transform: uppercase; letter-spacing: .04em; }
+  .big { font-size: 28px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .row { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; padding: 2px 0; }
+  .up { color: #146c2e; font-weight: 600; } .down { color: #b3261e; font-weight: 600; }
+  .warn { color: #b3261e; }
+  svg { width: 100%; height: 90px; display: block; }
+  .legend span { margin-right: 12px; font-size: 13px; }
+  .k1 { color: #2a6fdb; } .k2 { color: #d9822b; } .k3 { color: #146c2e; }
+</style>
+</head>
+<body>
+<h1>StockFlow live</h1>
+<div class="sub" id="status" aria-live="polite">connecting…</div>
+<div class="grid">
+  <section class="card"><h2>App servers</h2><div id="replicas"></div></section>
+  <section class="card"><h2>Stock (sellable)</h2>
+    <div class="row"><span>available</span><span id="available">–</span></div>
+    <div class="row"><span>held</span><span id="reserved">–</span></div>
+    <div class="row"><span>sold</span><span id="sold">–</span></div></section>
+  <section class="card"><h2>Orders</h2><div id="orders"></div></section>
+  <section class="card"><h2>Payments needing a human</h2><div class="big" id="stuck">–</div></section>
+</div>
+<section class="card" style="margin-top:12px">
+  <h2>Last 2 minutes</h2>
+  <div class="legend"><span class="k1">■ available</span><span class="k2">■ held</span><span class="k3">■ sold</span></div>
+  <svg id="chart" viewBox="0 0 600 90" preserveAspectRatio="none" role="img" aria-label="stock over time"></svg>
+</section>
+<script>
+const hist = [];
+const $ = id => document.getElementById(id);
+function rows(obj, fmt) {
+  return Object.entries(obj).map(([k, v]) => `<div class="row"><span>${k}</span>${fmt(v)}</div>`).join("") || "<div>none yet</div>";
+}
+function draw() {
+  const keys = ["available", "reserved", "sold"], colors = ["#2a6fdb", "#d9822b", "#146c2e"];
+  const max = Math.max(1, ...hist.flatMap(h => keys.map(k => h[k])));
+  $("chart").innerHTML = keys.map((k, i) => `<polyline fill="none" stroke="${colors[i]}" stroke-width="2" points="${
+    hist.map((h, x) => `${(x / 119) * 600},${88 - (h[k] / max) * 84}`).join(" ")}"/>`).join("");
+}
+async function tick() {
+  try {
+    const m = await (await fetch("/metrics", { cache: "no-store" })).json();
+    $("status").textContent = `updated ${new Date().toLocaleTimeString()} · answered by ${m.served_by}`;
+    $("replicas").innerHTML = rows(m.replicas, a => `<span class="${a ? "up" : "down"}">${a ? "alive" : "down"}</span>`);
+    for (const k of ["available", "reserved", "sold"]) $(k).textContent = m.stock[k];
+    $("orders").innerHTML = rows(m.orders_by_step, v => `<span>${v}</span>`);
+    $("stuck").textContent = m.stuck_payments;
+    $("stuck").className = "big" + (m.stuck_payments ? " warn" : "");
+    hist.push(m.stock); if (hist.length > 120) hist.shift(); draw();
+  } catch (e) {
+    $("status").textContent = "no answer from the API (both servers down?)";
+  }
+}
+tick(); setInterval(tick, 1000);
+</script>
+</body>
+</html>

@@ -54,3 +54,20 @@ def test_matches_bruteforce_and_never_worse_than_greedy():
             assert all(stock[n][s] >= q for s, q in lines.items())
         g = greedy(demand, stock, dist)
         assert o["shipments"] <= g["shipments"]
+
+
+def test_exact_beyond_20_candidates():
+    # 60 single-SKU holders near the customer would push the true answer out of a top-20 list
+    stock = {f"S{i}": {"A": 1} for i in range(30)} | {f"T{i}": {"B": 1} for i in range(30)}
+    stock["FAR"] = {"A": 1, "B": 1}
+    dist = {n: 1 + i for i, n in enumerate(stock)} | {"FAR": 500}
+    o = optimise({"A": 1, "B": 1}, stock, dist)
+    assert o["nodes"] == ["FAR"] and o["optimal"] and o["search"]["candidates"] == 61
+
+
+def test_sold_out_returns_fast():
+    import time
+    stock = {f"N{i}": {"A": 1} for i in range(200)}
+    t = time.perf_counter()
+    assert optimise({"A": 1, "Z": 1}, stock, {n: 1 for n in stock}) is None
+    assert time.perf_counter() - t < 0.01

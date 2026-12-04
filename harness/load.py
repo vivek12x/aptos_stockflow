@@ -2,6 +2,8 @@
 ~5% reserve and abandon (exercises expiry). Every request + response is recorded for replay."""
 import asyncio
 import json
+import multiprocessing as mp
+import os
 import random
 import sys
 import time
@@ -15,7 +17,8 @@ from harness.generator import CITIES, SKUS
 
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 5000
 IN_FLIGHT = 500
-# httpx's pool goes quadratic with thousands of queued waiters, so the client caps in-flight requests
+PROCS = 8  # one Python process can't keep 500 connections busy; it inflated p95 from 1.4 s to 10 s
+# httpx's pool goes quadratic with thousands of queued waiters, so each process caps in-flight requests
 gate = None
 
 
@@ -46,16 +49,32 @@ async def shopper(http, log, rng):
         await call(http, log, "/checkout", {"reservation_id": json.loads(text)["reservation_id"]})
 
 
-async def main():
+async def run_share(seed, n):
     global gate
-    gate = asyncio.Semaphore(IN_FLIGHT)
-    rng, log = random.Random(1), []
-    t = time.perf_counter()
+    gate = asyncio.Semaphore(IN_FLIGHT // PROCS)
+    rng, log = random.Random(seed), []
     async with httpx.AsyncClient(base_url=API, timeout=120,
-                                 limits=httpx.Limits(max_connections=IN_FLIGHT)) as http:
-        await asyncio.gather(*(shopper(http, log, random.Random(rng.random())) for _ in range(N)))
+                                 limits=httpx.Limits(max_connections=IN_FLIGHT // PROCS)) as http:
+        await asyncio.gather(*(shopper(http, log, random.Random(rng.random())) for _ in range(n)))
+    return log
+
+
+def worker(seed, n, q):
+    q.put(asyncio.run(run_share(seed, n)))
+
+
+def main():
+    q, t = mp.Queue(), time.perf_counter()
+    procs = [mp.Process(target=worker, args=(i, N // PROCS + (i < N % PROCS), q)) for i in range(PROCS)]
+    for p in procs:
+        p.start()
+    log = [x for _ in procs for x in q.get()]
+    for p in procs:
+        p.join()
     took = time.perf_counter() - t
-    (OUT / "requests.jsonl").write_text("\n".join(json.dumps(x) for x in log))
+    # APPEND=1 keeps earlier waves, so replay_keys also covers requests sent while servers died
+    with open(OUT / "requests.jsonl", "a" if os.environ.get("APPEND") else "w") as f:
+        f.write("".join(json.dumps(x) + "\n" for x in log))
     ms = sorted(x["ms"] for x in log)
     print(f"{len(log)} requests in {took:.1f}s, p50 {ms[len(ms)//2]:.0f} ms, p95 {ms[int(len(ms)*.95)]:.0f} ms")
     for (path, code), n in sorted(Counter((x["path"], x["code"]) for x in log).items()):
@@ -63,4 +82,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

@@ -88,3 +88,21 @@ def test_replan_at_checkout_upgrades_to_one_shipment(db):
         assert c.execute("SELECT node_id, available, reserved, sold FROM stock_shards WHERE shard_no=1 "
                          "ORDER BY node_id, sku").fetchall() == [
             ("S7", 1, 0, 0), ("W1", 1, 0, 0), ("W2", 0, 0, 1), ("W2", 0, 0, 1)]
+
+
+def test_hot_sku_is_detected_and_sharded_automatically(db):
+    from app.workers.hotspot import detect_once
+    db("W1", 12.9, 77.6, {"HOT": (200, 2), "COLD": (200, 2)})
+
+    async def go():
+        p = await open_pool(TEST_URL, 20)
+        await asyncio.gather(*(reserve(p, 12.9, 77.6, [{"sku": "HOT", "qty": 1}]) for _ in range(60)))
+        await reserve(p, 12.9, 77.6, [{"sku": "COLD", "qty": 1}])
+        first, again = await detect_once(p), await detect_once(p)
+        await p.close()
+        return first, again
+    first, again = run(go())
+    assert first == ["HOT"] and again == []  # resharded once, cold SKU left alone
+    rows = shard_rows("HOT", "W1")
+    assert len(rows) == 9 and rows[0] == (0, 2, 2, 0, 0)
+    assert sum(r[2] for r in rows[1:]) == 140 and sum(r[3] for r in rows[1:]) == 60

@@ -36,6 +36,7 @@ services:
 
   nginx:
     image: nginx:1.27
+    ulimits: { nofile: { soft: 65535, hard: 65535 } }
     volumes: ["./nginx.conf:/etc/nginx/nginx.conf:ro"]
     ports: ["8080:80"]
     depends_on: [api-1, api-2]

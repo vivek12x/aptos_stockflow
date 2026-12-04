@@ -9,7 +9,7 @@ import app.saga as saga
 from app.idempotency import idempotent
 from app.store.db import open_pool, reserve
 from app.workers.recovery import recover_pass
-from tests.conftest import TEST_URL, run
+from tests.conftest import TEST_URL, run, stock
 from tests.test_saga import FakeProvider
 
 
@@ -183,3 +183,31 @@ def test_retry_after_first_call_crashed_returns_recovered_order(db, monkeypatch)
     retry = run(go())
     assert retry.status_code == 201 and json.loads(retry.body)["status"] == "CONFIRMED"
     assert_clean()
+
+
+def test_provider_down_backs_off_and_is_flagged_stuck(db):
+    from app.workers.recovery import stuck_payments
+    db("W1", 12.9, 77.6, {"A": (10, 1)})
+    prov = FakeProvider("TIMEOUT_CHARGED", down=True)
+
+    async def go():
+        p = await open_pool(TEST_URL)
+        r = await reserve(p, 12.9, 77.6, [{"sku": "A", "qty": 1}])
+        oid = await saga.start(p, r["reservation_id"])
+        await saga.advance(p, prov, oid)
+        waits = []
+        for _ in range(3):
+            await asyncio.to_thread(expire_leases)
+            await recover_pass(p, prov)
+            async with p.connection() as c:
+                waits.append((await (await c.execute(
+                    "SELECT round(extract(epoch FROM lease_until - now())) FROM orders")).fetchone())[0])
+        async with p.connection() as c:
+            await c.execute("UPDATE orders SET updated_at = now() - interval '6 minutes'")
+        stuck = await stuck_payments(p)
+        await p.close()
+        return waits, stuck
+    waits, stuck = run(go())
+    assert [int(w) for w in waits] == [2, 4, 8]
+    assert len(stuck) == 1
+    assert stock("A", "W1") == (9, 1, 0)  # still held while unresolved

@@ -77,3 +77,13 @@ CREATE TABLE IF NOT EXISTS stock_ledger (
   ref_id      UUID,
   at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- added after Phase 7: retry count for payment checks (growing backoff)
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS stock_ledger_recent ON stock_ledger (at, cause);
+
+-- added after Phase 7: one row per app server, refreshed every second (dashboard liveness)
+CREATE TABLE IF NOT EXISTS heartbeats (
+  replica TEXT PRIMARY KEY,
+  seen_at TIMESTAMPTZ NOT NULL
+);
