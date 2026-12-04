@@ -22,17 +22,25 @@ PROCS = 8  # one Python process can't keep 500 connections busy; it inflated p95
 gate = None
 
 
+RETRIES = 20  # like a real client: on "no server" (502) or a dropped connection, retry the SAME key
+
+
 async def call(http, log, path, body):
     key = str(uuid.uuid4())
-    async with gate:
-        t = time.perf_counter()
-        try:
-            r = await http.post(path, json=body, headers={"Idempotency-Key": key})
-            code, text = r.status_code, r.text
-        except httpx.HTTPError as e:
-            code, text = 0, repr(e)
+    t, tries = time.perf_counter(), 0
+    while True:
+        async with gate:
+            try:
+                r = await http.post(path, json=body, headers={"Idempotency-Key": key})
+                code, text = r.status_code, r.text
+            except httpx.HTTPError as e:
+                code, text = 0, repr(e)
+        if code not in (0, 502, 503) or tries == RETRIES:
+            break
+        tries += 1
+        await asyncio.sleep(0.5)
     log.append({"path": path, "key": key, "body": body, "code": code, "resp": text,
-                "ms": (time.perf_counter() - t) * 1000})
+                "ms": (time.perf_counter() - t) * 1000, "retries": tries})
     return code, text
 
 
@@ -77,6 +85,8 @@ def main():
         f.write("".join(json.dumps(x) + "\n" for x in log))
     ms = sorted(x["ms"] for x in log)
     print(f"{len(log)} requests in {took:.1f}s, p50 {ms[len(ms)//2]:.0f} ms, p95 {ms[int(len(ms)*.95)]:.0f} ms")
+    print(f"  retried with the same key: {sum(x['retries'] > 0 for x in log)} requests, "
+          f"{sum(x['retries'] for x in log)} retries")
     for (path, code), n in sorted(Counter((x["path"], x["code"]) for x in log).items()):
         print(f"  {path:14} {code}  {n}")
 

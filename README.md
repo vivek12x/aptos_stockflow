@@ -32,6 +32,8 @@ with the toy-shop version, then says what StockFlow actually does.
       │ HTTP API  │             │ HTTP API  │
       │ sweeper   │             │ sweeper   │   releases expired holds
       │ recovery  │             │ recovery  │   finishes orders a dead server left behind
+      │ hotspot   │             │ hotspot   │   splits busy items into shards
+      │ heartbeat │             │ heartbeat │   "I'm alive", for the dashboard
       └─────┬─────┘             └─────┬─────┘
             └────────────┬────────────┘
                    ┌─────▼─────┐          ┌──────────────────┐
@@ -43,8 +45,8 @@ with the toy-shop version, then says what StockFlow actually does.
 
 - **nginx** spreads requests over the two servers. If one dies, nginx retries on the other.
   That is safe because every write carries an idempotency key (see Level 1).
-- **api-1 and api-2** run the same code. Each also runs two background loops: the sweeper and
-  recovery.
+- **api-1 and api-2** run the same code. Each also runs four background loops: the sweeper,
+  recovery, hot-item detection and a heartbeat.
 - **Postgres** holds everything: stock, reservations, orders, idempotency keys and a log of
   every stock movement. Killing a server loses nothing, because nothing lives in its memory.
 - **Mock payment** is a fake card provider. It declines some charges and times out on others, so
@@ -121,11 +123,14 @@ order is finished. Not charged means the stock goes back.
 shop, which means three boxes. The smart way notices that one storeroom has all three, so one
 box, even if it is a bit farther away.
 
-**StockFlow:** this is a set cover problem. The optimiser tries every combination of 1 location,
-then 2, then 3, then 4, and stops at the first size that can fill the order. Within that size it
-picks the shortest total distance. It looks at the 20 best candidate locations, so the worst case
-is about 6,000 checks per order. When it can prove the answer is the best one, it says
-`optimal: true`.
+**StockFlow:** this is a set cover problem. The goal is the fewest boxes, then the shortest
+total distance. Any valid plan must include a location that holds the item with the fewest
+holders, so the search only branches on those places, then repeats for the next missing item.
+It drops any branch that already needs more boxes, or more distance, than the best plan found so
+far. That keeps the search small enough to check every location, and the answer is marked
+`optimal: true`. A fixed limit of 20,000 search steps bounds the time; past it, StockFlow falls
+back to searching the 20 most promising locations and says `optimal: false`. If the shop does
+not have enough of an item anywhere, it answers "out of stock" straight away.
 
 At checkout it runs again with the stock the order holds plus anything that became free. It
 switches plans only if the new one is strictly better.
@@ -166,6 +171,9 @@ Measured with 4,000 units and 500 shoppers at once:
 The gain flattens after 8 shards, because by then the row lock is no longer the bottleneck. The
 stock totals are checked after every run.
 
+Nobody has to flag a hot item. Every 5 seconds a helper counts reservations per item; an item
+with more than 50 in 10 seconds is split into 8 shards automatically.
+
 ![hot item benchmark](docs/charts/hotsku.png)
 
 ### Why did my order ship from so far away?
@@ -200,11 +208,14 @@ The explanation is saved at the moment the decision is made, because stock chang
 | Check | Result |
 |---|---|
 | 5,000 shoppers at once, api-1 killed mid-sale | all stock checks pass, no server errors |
+| Random kills 3 times, then both servers killed at once | all stock checks pass, every unfinished order completed after restart |
+| Latency, 5,000 shoppers | p50 451 ms, p95 1.9 s (mostly the 2 s payment timeout); whole run 9 s |
 | 500 repeated requests with the same key | 500 identical responses, 0 new orders |
 | Held stock after the kill | back to 0 within 6 minutes |
 | Stock log audit | full history replayed, never negative, safety stock untouched |
 | Orders split into several boxes, 2,000 test carts | 96.7% with nearest-location → 11.6% with StockFlow |
-| Orders split into several boxes, live sale | 32.6% → 23.4% (31 orders improved at checkout) |
+| Orders split into several boxes, live sale | 35.1% → 22.5% (64 orders improved at checkout) |
+| Live orders proven optimal | 640 of 645 (the other 5 needed more than 4 boxes) |
 | Hot item, 1 → 16 shards | 5.7x more reservations per second |
 
 ---
@@ -221,6 +232,25 @@ The explanation is saved at the moment the decision is made, because stock chang
 | 5 | Docker Compose with 2 servers and nginx, load test, kill test, replay, stock checks | Done |
 | 6 | Level 3: sharded hot items, explain API, re-plan at checkout, stock history audit | Done |
 | 7 | README, metrics endpoint, clean-copy run check | Done |
+| + | Improvements after Phase 7 (see below) | Done |
+
+---
+
+## Improvements after Phase 7
+
+These came after the planned phases. Full write-up, with the toy-shop version of each:
+[`docs/improvements.md`](docs/improvements.md).
+
+| # | Improvement | Result |
+|---|---|---|
+| 1 | Found the slow p95: it was the load generator, not StockFlow | p95 10.5 s → 1.9 s |
+| 2 | nginx ran out of file handles under real load | 44 server errors → 0 |
+| 3 | Exact allocation over every location, instant "out of stock" | 640 of 645 live orders proven optimal |
+| 4 | Growing retry delay for unresolved payments, alert after 5 minutes | 2, 4, 8 … 300 s |
+| 5 | Busy items are split into shards automatically | no admin call needed |
+| 6 | Live dashboard | `localhost:8080/dashboard` |
+| 7 | Harsher kill test: random kills, then both servers at once | `MODE=hard ./harness/chaos.sh` |
+| 8 | One-command run and CI | `./run_all.sh`, GitHub Actions |
 
 ---
 
@@ -230,9 +260,20 @@ The explanation is saved at the moment the decision is made, because stock chang
 
 - Docker (Docker Desktop, OrbStack or Colima)
 - Python 3.12 or newer
-- Postgres 16 on your machine, only for the unit tests and the hot-item benchmark
 
-### Steps
+### One command
+
+```bash
+./run_all.sh
+```
+
+This starts Docker if needed, starts StockFlow, runs the tests, the kill test and both
+benchmarks, and prints `ALL PASSED` at the end. Use `MODE=hard ./run_all.sh` for the harsher kill
+test. Logs go to `harness/out/`.
+
+While it runs, open `http://localhost:8080/dashboard` to watch the servers and stock live.
+
+### Step by step
 
 1. Start Docker. With Colima:
    ```bash
@@ -250,9 +291,12 @@ The explanation is saved at the moment the decision is made, because stock chang
    ```bash
    python3 -m venv .venv && .venv/bin/pip install -r requirements.txt -r requirements-harness.txt
    ```
-5. Run the unit and integration tests (needs a local database called `aptos_test`):
+5. Run the unit and integration tests against the Docker Postgres:
    ```bash
-   createdb aptos_test && .venv/bin/python -m pytest -q
+   docker compose exec -T postgres createdb -U aptos aptos_test
+   ```
+   ```bash
+   TEST_DATABASE_URL=postgresql://aptos:aptos@localhost:5433/aptos_test .venv/bin/python -m pytest -q
    ```
 6. Run the full sale with a server kill (about 6 minutes):
    ```bash
@@ -260,18 +304,27 @@ The explanation is saved at the moment the decision is made, because stock chang
    ```
    This loads the data, sends 5,000 shoppers, kills api-1 three seconds in, checks stock, replays
    500 keys, restarts api-1, waits for held stock to reach 0, audits the stock log and prints the
-   allocation report. It exits with an error if any check fails.
+   allocation report. It exits with an error if any check fails. For random kills and then both
+   servers at once:
+   ```bash
+   MODE=hard ./harness/chaos.sh
+   ```
 7. Run the benchmarks:
    ```bash
    .venv/bin/python -m harness.alloc_bench
    ```
    ```bash
-   .venv/bin/python -m harness.hotsku_bench
+   BENCH_DB=postgresql://aptos:aptos@localhost:5433/aptos_bench .venv/bin/python -m harness.hotsku_bench
    ```
 8. Stop everything:
    ```bash
    docker compose down
    ```
+
+### CI
+
+`.github/workflows/ci.yml` runs the tests on every push. Run the workflow by hand from the
+Actions tab to also run the hard kill test; its logs are uploaded with the run.
 
 ## API
 
@@ -284,7 +337,8 @@ The explanation is saved at the moment the decision is made, because stock chang
 | GET | `/stock/{sku}` | Per location: available, held, sold, safety stock, number of shards |
 | POST | `/admin/skus/{sku}/shards` | Split an item's stock into N shards |
 | GET | `/health` | Database reachable |
-| GET | `/metrics` | Counts of orders by step, holds by status and stock moves by cause |
+| GET | `/metrics` | Orders by step, holds by status, stock totals, stuck payments, which servers are alive |
+| GET | `/dashboard` | Live page built on `/metrics`, refreshed every second |
 
 Both POST endpoints need an `Idempotency-Key` header.
 
@@ -305,23 +359,25 @@ Content-Type: application/json
 app/engine/    logic with no database or network: optimiser, saga steps, shard choice
 app/store/     schema.sql and every database query
 app/saga.py    checkout steps, undo, re-plan at checkout
-app/workers/   sweeper and recovery loops
-app/api/       HTTP routes
+app/workers/   sweeper, recovery and hot-item loops
+app/api/       HTTP routes; app/dashboard.html is the live page
 harness/       data generator, mock payment, load test, kill test, checks, benchmarks
-tests/         28 tests: races, expiry, payment outcomes, crashes, idempotency, Level 3
+tests/         32 tests: races, expiry, payment outcomes, crashes, idempotency, Level 3
+docs/          improvements.md, benchmark charts
+run_all.sh     everything in one command
 ```
 
 ## Known limits
 
 - Every unit has the same price (`PRICE_MINOR`).
-- The best plan is guaranteed only within the top 20 locations and up to 4 boxes. Past that,
-  StockFlow uses a simpler plan and marks it `optimal: false`.
+- The best plan is guaranteed up to 4 boxes and 20,000 search steps. Past that, StockFlow uses a
+  simpler plan and marks it `optimal: false`.
 - Distance is a straight line, not road distance.
-- An unresolved payment is re-checked every 15 seconds, not with a growing delay.
-- Hot items are split by an admin call, not detected automatically.
+- A stuck payment raises an alert in the logs and `/metrics`, but nothing pages a person.
+- Shards are added automatically but never merged back after the sale.
 - The admin route has no login. Postgres is a single instance.
 
 ## Next steps
 
-Per-item prices, growing retry delays with an alert for long-unresolved payments, automatic
-hot-item detection, road distance, a login for admin routes, and a standby Postgres.
+Per-item prices, sending stuck-payment alerts to a pager, merging shards after a sale, road
+distance, a login for admin routes, and a standby Postgres.
