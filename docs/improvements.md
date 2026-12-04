@@ -223,6 +223,14 @@ Nothing checked that orders and payments agreed.
 - `invariant_check.py --money` asks the provider about every finished order: every `CONFIRMED`
   order must be charged, and every declined or failed one must not be (or must be refunded).
 - `MODE=hard` now also kills the payment provider mid-sale.
+- The first hard run with this check caught a real bug. A server whose lease had run out kept
+  working on an order that another server had already confirmed, then refunded it. Now the refund
+  only happens if this server wins the guarded `PAID → FAILED` step
+  (`test_stale_owner_never_refunds_an_order_another_replica_confirmed`).
+
+**Result:** 6,187 requests across both waves. 1,278 confirmed, 247 declined, 402 failed (charges
+lost while the provider was down). Every one of them agrees with the provider, and no order was
+left unresolved.
 
 ## 14. Hot items in the main sale
 
