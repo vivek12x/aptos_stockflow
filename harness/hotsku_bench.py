@@ -19,7 +19,7 @@ UNITS, CLIENTS, PROCS = 4000, 500, 4
 def setup(shards):
     from app.store.db import SCHEMA
     with psycopg.connect(URL, autocommit=True) as c:
-        c.execute("DROP TABLE IF EXISTS stock_ledger, idempotency_keys, orders, reservation_lines, "
+        c.execute("DROP TABLE IF EXISTS schema_meta, heartbeats, stock_ledger, idempotency_keys, orders, reservation_lines, "
                   "reservations, stock_shards, nodes CASCADE")
         c.execute(SCHEMA)
         c.execute("INSERT INTO nodes VALUES ('W1','warehouse',12.9,77.6)")

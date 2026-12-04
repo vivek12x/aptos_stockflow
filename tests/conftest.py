@@ -7,7 +7,7 @@ import pytest
 from app.store.db import SCHEMA
 
 TEST_URL = os.environ.get("TEST_DATABASE_URL", "postgresql:///aptos_test")
-TABLES = "stock_ledger, idempotency_keys, orders, reservation_lines, reservations, stock_shards, nodes"
+TABLES = "schema_meta, heartbeats, stock_ledger, idempotency_keys, orders, reservation_lines, reservations, stock_shards, nodes"
 
 
 @pytest.fixture

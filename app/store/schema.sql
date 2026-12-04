@@ -87,3 +87,7 @@ CREATE TABLE IF NOT EXISTS heartbeats (
   replica TEXT PRIMARY KEY,
   seen_at TIMESTAMPTZ NOT NULL
 );
+
+-- Bump SCHEMA_VERSION in db.py when this file changes. Booting servers skip DDL when it matches,
+-- because even "IF NOT EXISTS" DDL takes table locks that deadlocked live checkouts on restart.
+CREATE TABLE IF NOT EXISTS schema_meta (version INT NOT NULL);

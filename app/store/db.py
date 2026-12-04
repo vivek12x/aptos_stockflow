@@ -13,6 +13,7 @@ from app.engine.shards import probe_order, split
 DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql:///aptos")
 HOLD = timedelta(seconds=int(os.environ.get("HOLD_SECONDS", "300")))
 SCHEMA = (Path(__file__).parent / "schema.sql").read_text()
+SCHEMA_VERSION = 2  # bump when schema.sql changes
 
 
 class OutOfStock(Exception):
@@ -24,8 +25,18 @@ async def open_pool(url=DATABASE_URL, size=int(os.environ.get("DB_POOL_SIZE", "1
     await pool.open()
     async with pool.connection() as conn:
         await conn.execute("SELECT pg_advisory_lock(42)")  # two replicas booting: one runs DDL at a time
-        await conn.execute(SCHEMA)
-        await conn.execute("SELECT pg_advisory_unlock(42)")
+        try:
+            applied = False
+            if (await (await conn.execute("SELECT to_regclass('schema_meta')")).fetchone())[0]:
+                cur = await conn.execute("SELECT max(version) FROM schema_meta")
+                applied = (await cur.fetchone())[0] == SCHEMA_VERSION
+            if not applied:
+                await conn.execute(SCHEMA)
+                await conn.execute("DELETE FROM schema_meta")
+                await conn.execute("INSERT INTO schema_meta VALUES (%s)", (SCHEMA_VERSION,))
+            await conn.commit()
+        finally:
+            await conn.execute("SELECT pg_advisory_unlock(42)")
     return pool
 
 
