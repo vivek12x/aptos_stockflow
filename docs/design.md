@@ -1,110 +1,182 @@
 # StockFlow design
 
-## 1. The problem and why it is hard
+## 1. What I was solving
 
-This project is for a flash sale on 50 scarce items across 5 warehouses and 200 stores, running on two app servers that can be killed at any moment. The old system oversold 1,800 units, split single orders into 3 or 4 separate shipments, and left held stock locked for hours.
+A retailer runs a 10-minute flash sale on 50 scarce items, with stock spread over 5 warehouses and 200 stores. Their old system went wrong in three ways. It sold 1,800 units it did not have, it shipped single orders in 3 or 4 boxes, and abandoned carts kept stock locked for hours.
 
-Writing the FastAPI endpoints (/reservations and /checkout) is the easy part. Anyone can wire up JSON routes in an hour. The real work is underneath, where four problems decide whether the system actually holds up:
+The API itself is small: reserve stock, check out, look at an order. What made the project hard were the problems underneath it:
 
-1. Stopping oversells without a global lock. Stock is updated with a conditional row update per item, location, and shard (`UPDATE ... WHERE available >= qty`), and a Postgres CHECK constraint enforces `available + reserved + sold = initial`.
-2. Handling payment timeouts. A timeout is neither success nor failure, so it goes into an explicit `PAYMENT_UNKNOWN` state. The stock stays held while we ask the payment provider by order id.
-3. Picking where to ship from. Greedy nearest-location picking splits multi-item orders into too many boxes, so the allocator uses exact branch and bound to pick the fewest shipments first and shortest distance second.
-4. Recovering after `kill -9`. Every step of the checkout saga is saved to Postgres before the action runs, with a 15-second lease so the other server can pick it up if the owner dies.
+1. Two servers must never sell the same last unit, and I didn't want a global lock that turns the whole sale into one queue.
+2. A payment call that times out has not succeeded and has not failed. If I guess wrong, either the customer pays twice or someone gets stock for free.
+3. Picking where to ship from is a set cover problem. Picking the nearest location for each item is exactly what split orders into several boxes.
+4. A server can be killed between any two lines of code, and the other server has to be able to finish whatever it left behind.
 
-Out of these four, I found crash recovery around payment timeouts the hardest. When a server gets killed right in the middle of a charge call, everything in memory is gone and you have no way to know if the payment provider received the request. Saving `PAYMENT_PENDING` before calling the provider and having recovery query `GET /charges/{order_id}` instead of ever charging again is what makes it safe.
+Of these, the one I spent the most time on was the fourth one combined with the second: a server dying in the middle of a charge.
 
-## 2. Assumptions
+## 2. Assumptions I made
 
-The spec left a few things open, so I made these choices up front:
+The spec left some things open, so I decided them early:
 
-- Stock is reserved at specific locations (warehouses or stores) when a reservation is created, and then re-planned at checkout.
-- Safety stock lives in its own shard (shard 0), and selling code only ever touches shard 1 and above.
-- One location equals one shipment.
-- Distance is straight-line km from the location to the customer.
-- Money is stored as integer minor units, with one flat unit price (`PRICE_MINOR`).
-- Holds last 5 minutes.
-- Checkout works either with an existing `reservation_id`, or directly with cart lines (reserve and pay in one call).
+1. Stock is reserved at specific locations when the reservation is made, not from one network-wide pool. The rule "available + reserved + sold = initial" has to hold for every item at every location, and this keeps it checkable. To avoid getting stuck with an early, worse choice, checkout runs the optimiser again and switches only if it finds a strictly better plan.
+2. Safety stock lives in its own row (shard 0) that selling code never reads. I preferred this to a `WHERE` clause that every future query would have to remember.
+3. One location is one shipment, so "fewest shipments" means "fewest locations".
+4. Distance is straight-line kilometres to the customer.
+5. Money is stored in integer minor units with one flat price per unit.
+6. Holds last 5 minutes.
+7. Checkout accepts either a reservation id or the cart lines directly, because the last-unit race in the spec checks out without reserving first.
 
-Two of these mattered most.
+## 3. How it is put together
 
-First, reserving at specific locations instead of one big network pool. The stock rule `available + reserved + sold = initial` has to hold for every item at every location, so picking locations up front keeps the math honest. The risk is locking into a worse plan if stock opens up somewhere else a minute later. To fix that, checkout runs the optimiser again using the stock the order already holds plus whatever is free right now, and only swaps if the new plan is strictly better.
+```
+ shoppers ──► nginx ──┬──► api-1 ─┐
+                      └──► api-2 ─┼──► Postgres (all state)
+                                  └──► payment provider (mock)
+```
 
-Second, putting safety stock in shard 0. Instead of hoping every future SQL query remembers to subtract a safety buffer in a WHERE clause, the table structure itself makes it impossible for an online order to touch safety stock.
+nginx splits traffic between two identical FastAPI servers. Neither server keeps anything important in memory; everything lives in Postgres. That is the whole reason a `kill -9` is survivable: the other server reads the same database and carries on.
 
-## 3. Traps I caught before coding
+Each server also runs four small background loops:
 
-Before writing the code, I mapped out a few ways things could go wrong:
+1. A sweeper that releases expired holds every second.
+2. A recovery loop that picks up orders whose owner has gone quiet.
+3. A hot-item detector that splits an item's stock into shards when it gets busy.
+4. A heartbeat, so the dashboard can show which servers are alive.
 
-- A hold expires while the customer is paying. Checkout moves the reservation from `HELD` to `CHECKOUT`, and the expiry sweeper only touches `HELD` rows.
-- A server dies during the payment call. Recovery treats an expired `PAYMENT_PENDING` lease the same as `PAYMENT_UNKNOWN`: it asks the provider, never charges again.
-- An early location choice locks in extra shipments. Checkout re-plans with held plus free stock and swaps only if strictly better.
-- A retried request runs twice. The idempotency key is claimed with an INSERT, and the provider charge is keyed by `order_id`.
-- A server dies right after claiming an idempotency key, before creating an order or reservation. After 10 seconds, a retry takes over the stale key and runs the request.
+I left out Redis and Kafka on purpose. Every guarantee in this system needs a transaction. With a second store, a crash at the wrong moment leaves two sources of truth that disagree. One Postgres was fast enough for this sale, and in production I would give it a hot standby rather than add another store.
 
-Here is how the second trap works step by step when a server dies mid-payment:
+The mock payment provider declines 15% of charges and times out on 5%. It stores charges on disk, so it remembers them after a restart, and it can be asked whether a given order was charged.
 
-1. When checkout starts, the server moves the reservation from `HELD` to `CHECKOUT` so the sweeper will not expire it, and inserts an order at `RESERVATION_CONFIRMED`.
-2. Before calling the payment provider, it updates the order to `PAYMENT_PENDING` in Postgres with a 15-second lease.
-3. Suppose `kill -9` hits that server right after it sends `/charge`, before it can save the response.
-4. After 15 seconds, the other server's recovery loop sees the expired lease on `PAYMENT_PENDING`. Because it knows a charge call might have already gone out, it never calls `/charge` again.
-5. Instead, it calls `GET /charges/{order_id}`. If the provider says `CHARGED`, recovery moves the order to `PAID` and finishes allocating the stock. If the provider says `NOT_CHARGED` (404), recovery releases the held stock and marks the order `FAILED`.
+## 4. The data
 
-## 4. Architecture
+The main table is `stock_shards`, with one row per item, location and shard. It has a Postgres `CHECK` that `available + reserved + sold = initial`, and every column must stay at zero or above. Even if my code had a bug, the database would refuse to oversell.
 
-Two identical, stateless FastAPI servers sit behind nginx, and Postgres holds all state. Each server runs four background loops: the expiry sweeper, saga recovery, hot-item detection, and a 1-second heartbeat. A mock payment provider (15% decline, 5% timeout, durable and queryable) stands in for a real gateway.
+Around it are:
 
-There is no Redis or Kafka. Every guarantee needs a transaction, and adding a second store would mean two places that could disagree after a crash.
+1. `reservations` and `reservation_lines`: what is held, where it came from, and when the hold expires.
+2. `orders`: which checkout step each order is on, who is working on it, and until when (the lease).
+3. `idempotency_keys`: each key with the exact response it produced.
+4. `stock_ledger`: every stock movement and why it happened, written in the same transaction as the movement itself. This lets me replay the whole sale afterwards.
 
-For a 10-minute flash sale on 50 items, one Postgres database is fast enough and keeps the design simple. Reserving stock, claiming an idempotency key, moving a saga step, and writing to the stock ledger all happen in regular SQL transactions. For real production, though, one Postgres node is a single point of failure: if that machine goes down, checkout stops. In production I would run Postgres with a hot standby (primary plus synchronous replica with automatic failover) and put a connection pooler like PgBouncer in front of it.
+## 5. How each part works
 
-## 5. Key decisions and trade-offs
+### 5.1 Not overselling
 
-There were a few places where I had to pick one approach over another:
+Taking stock is a single statement:
 
-- Conditional `UPDATE ... WHERE available >= qty` instead of a global lock or read-then-write. Reading stock in Python and updating it afterwards races when two servers run at once, and a global lock slows everyone down. A conditional update lets Postgres enforce the rule atomically, and for hot items, splitting stock into shards spreads updates across multiple rows.
-- Sweeper with `SKIP LOCKED` on every server instead of Redis TTLs. It can be up to 1 second late, but it stays inside Postgres transactions.
-- Holding stock and querying the provider on `PAYMENT_UNKNOWN` instead of guessing success or failure. Guessing failure risks double-charging on retry, and guessing success risks giving away unpaid stock. The trade-off is that stock stays held until resolved (recovery backs off from 2 s up to 300 s, and logs an alert after 5 minutes).
-- Exact branch and bound with a 20,000-step budget instead of greedy or a fixed top-20 cap. Greedy picks the nearest location per item and splits orders into extra boxes. Branch and bound branches on the item with the fewest holders and prunes worse plans early, while the 20,000-step budget keeps it bounded (falling back to top-20 exhaustive above 4 shipments or past the budget).
-- Leases plus a recovery loop on every server instead of electing a leader. It takes up to 15 seconds for the other server to take over, but there is no leader election to break.
-- Auto-detected sharded counters instead of a per-item queue. Units can get stranded across shards, which the sweep path handles.
-- Tight nginx timeouts (1 s connect, 5 s read) instead of the 60 s defaults, so a killed container fails over quickly.
+```sql
+UPDATE stock_shards SET available = available - :qty, reserved = reserved + :qty
+ WHERE sku = :sku AND node_id = :node AND shard_no = :shard AND available >= :qty
+```
 
-## 6. Evidence from tests
+If two servers go for the last unit, Postgres locks the row. One update changes it, and the other finds `available >= qty` is now false and changes nothing. There is never a moment where Python has read a number that is already out of date.
 
-Here is what the tests and benchmarks showed:
+### 5.2 Holds that actually expire
 
-- Concurrency: 50 parallel attempts on 1 unit through 2 servers produced 1 winner, enforced by the DB CHECK constraint.
-- Stock invariant: replaying the stock ledger in `history_check.py` confirmed stock never went negative and safety stock was never touched.
-- Crash survival: crash tests at every saga step and the hard kill test (random kills 3 times, killing the payment provider, and killing both app servers at once) finished all unfinished orders after restart.
-- Money reconciliation: every confirmed order matched a charge at the payment provider, and every failed or declined order did not.
-- Idempotency: 500 replayed keys returned identical response bytes and created 0 new orders.
-- Allocation: split shipments dropped from 96.7% to 11.6% across 2,000 test carts, and 640 of 645 live orders were proven optimal.
-- Hot items: throughput went from 823 to 4,689 reservations/s with 16 shards (5.7x).
+A hold lasts 5 minutes. Both servers run the sweeper, and they use `FOR UPDATE SKIP LOCKED`, so they share the work and never release the same hold twice. When checkout starts, the reservation moves from `HELD` to `CHECKOUT`. The sweeper only looks at `HELD`, so stock can't be released while someone is paying.
 
-What convinces me most is the hard kill test combined with the ledger replay and money reconciliation. Killing containers at random, killing the payment provider, and killing both app servers at once, and still seeing every order finish cleanly with matching money and stock, shows the whole system works together under real chaos.
+### 5.3 Checkout as a list of saved steps
 
-The weakest claim is how much the allocator saves in real shipping costs. The drop from 96.7% to 11.6% split shipments and 640 of 645 optimal orders are real numbers, but the model uses straight-line distance (`haversine_km`) and treats every location as one flat shipment. Real road distance, carrier rates, and warehouse packing limits would change which plan is actually cheapest.
+An order moves through these steps:
 
-## 7. What I measured and fixed
+```
+RESERVATION_CONFIRMED → PAYMENT_PENDING → PAID → ALLOCATED → CONFIRMED
+                                       ↘ PAYMENT_DECLINED
+                                       ↘ PAYMENT_UNKNOWN → PAID … or FAILED
+```
 
-Running load and kill tests turned up several issues I would not have guessed from reading the code:
+I followed two rules throughout:
 
-- A 10.5 s p95 came from my own single-process load generator, not the servers (nginx logs showed server p95 was 1.4 s). Splitting the load generator across 8 processes brought it down to 1.9 s.
-- nginx ran out of file handles at 500 clients and threw HTTP 500s, fixed by raising `worker_rlimit_nofile` to 65535.
-- Running `CREATE TABLE IF NOT EXISTS` on every server restart took table locks and deadlocked live checkouts, fixed by checking `schema_meta` first.
-- CI pulled a different `opentelemetry-api` version than local, fixed by pinning dependencies.
-- A killed container goes silent instead of refusing connections, so nginx waited 60 s until I changed it to 1 s connect and 5 s read.
-- Keys orphaned by a crash mid-reservation hung retries until I added stale-key takeover after 10 s.
+1. Save the step before doing the thing. For example, the order is marked `PAYMENT_PENDING` in Postgres before the provider is called.
+2. Every move is guarded: `UPDATE orders SET step = :to WHERE id = :id AND step = :from`. If nothing changed, someone else already moved this order and this server backs off. Undo actions like releasing stock or refunding only happen after winning that move.
 
-This taught me to measure before guessing. Checking nginx's own timing (`rt=` vs `urt=`) immediately showed where the slow p95 was coming from, and running real load exposed problems that unit tests never hit.
+### 5.4 When the payment answer is unknown
 
-## 8. Left out on purpose and what I would do next
+A timeout moves the order to `PAYMENT_UNKNOWN`, and the stock stays held. Recovery then asks the provider "was order X charged?" and never charges again. Charges are keyed by order id anyway, so a duplicate call couldn't double-charge.
 
-Some things were left out on purpose for this project: per-item prices, road distance and carrier costs, exact search past 4 shipments, Postgres high availability, auth on `/admin/skus/{sku}/shards`, merging shards back down after a sale, and real paging for stuck payments (right now it only logs and shows up in `/metrics`).
+If the provider is down, recovery waits longer between tries: 2 s, 4 s, 8 s, up to 5 minutes. After 5 minutes it logs an alert and counts the order as a stuck payment in `/metrics`.
 
-If I had another week, I would build them in this order:
+### 5.5 Picking up after a crash
 
-1. Postgres high availability (primary plus standby with automatic failover), because right now the database is the single point of failure.
-2. Auth on the admin resharding route and real paging for stuck payments, since both are small changes that prevent big operational problems.
-3. Per-item pricing and real carrier/road-distance costs in the allocator, so amounts and shipping plans match real business rules.
-4. A background job to merge shards back down once a flash sale ends, so extra rows do not stay in `stock_shards` forever.
+The server working on an order holds a 15-second lease on it. If the lease runs out, the recovery loop on either server claims the order and continues from the saved step.
+
+The careful case is a server that died while the order said `PAYMENT_PENDING`. The charge may or may not have reached the provider, so recovery treats it exactly like an unknown payment: ask, don't charge.
+
+I chose leases over electing a leader because there is nothing to elect and nothing to fail over. Both servers recover, and the guarded steps stop them from doing the same work twice.
+
+### 5.6 Asking twice gives the same answer
+
+Every write needs an `Idempotency-Key`. The first request claims it with an `INSERT`, and the response is stored byte for byte. A repeat with the same key and body gets those exact bytes back; a repeat with a different body gets a 422.
+
+If the repeat arrives while the first request is still running, it waits up to 4 seconds, then answers "in progress" so the client can ask again. If the first request's server died, the retry rebuilds the answer from the order or reservation it created. If it created nothing and the key is more than 10 seconds old, the retry takes the key over and does the work itself.
+
+### 5.7 Choosing where to ship from
+
+The goal is the fewest shipments first, then the shortest distance. The search works like this:
+
+1. If any item doesn't have enough stock anywhere, answer "out of stock" immediately.
+2. Take the item held by the fewest locations. Every valid plan must include one of them, so only those are worth trying first.
+3. Keep the best plan found so far and drop any branch that can't beat it.
+4. Stop after 20,000 steps or past 4 shipments, fall back to a simpler search, and mark the answer as not proven optimal.
+
+At checkout the search runs again over the stock the order already holds plus whatever is free now, and switches only if the result is strictly better.
+
+### 5.8 Hot items
+
+When thousands of people want the same item, they all wait on the same row. I split that item's stock at each location into several rows (shards). Each buyer starts at a shard picked from a hash of their reservation and moves on to the others, so no unit is stranded in a shard nobody checks.
+
+The detector does this by itself: more than 50 reservations in 10 seconds splits the item into 8 shards. A Postgres advisory lock makes sure only one server does the split.
+
+### 5.9 "Why did my order ship from there?"
+
+`GET /orders/{id}/allocation/explain` shows the plan that was chosen, what the nearest-location approach would have done, why each nearby location lost, and the smallest stock change that would have saved a box. It is saved at the moment of the decision, so it explains what really happened, not a recalculation.
+
+## 6. What happens when things break
+
+1. **Two servers want the last unit.** One wins and the other gets a 409.
+2. **A server is killed before or after calling the payment provider.** Within 15 seconds the other server takes over and asks the provider what happened.
+3. **The provider times out or goes down.** The stock stays held and recovery keeps asking, waiting longer each time.
+4. **A client retries.** It gets the same answer and no second order.
+5. **Both servers are killed at once.** Nothing is lost, because it is all in Postgres, and every order finishes after the restart.
+6. **A killed server stops answering.** nginx gives up on it after 1 second to connect or 5 seconds to reply, and sends the request to the other server.
+
+## 7. What I traded away
+
+1. The sweeper can be up to a second late. I accepted that to keep expiry inside Postgres transactions instead of using Redis timeouts.
+2. An unknown payment keeps stock held until it is resolved. That is slower than guessing, but guessing loses money or stock.
+3. The exact search has a budget, so very large orders get a "good" plan rather than a proven best one.
+4. Recovery can take up to 15 seconds to notice a dead server. That is the price of not running a leader election.
+5. Shards add rows and need a sweep path for leftover units.
+6. One Postgres is simple, but it is a single point of failure.
+
+## 8. How I know it works
+
+1. I ran 50 buyers for one unit through both servers at once. Exactly one got it.
+2. In the hard test I killed a random server three times, killed the payment provider, then killed both servers together, and sent a second wave of shoppers afterwards. Every order finished.
+3. After that run I checked every finished order against the payment provider. All 1,278 confirmed orders were charged, and none of the 649 declined or failed ones were.
+4. I replayed 500 requests with their original keys. All 500 answers came back identical, and no new orders were created.
+5. Held stock dropped to zero within 325 seconds of the test ending.
+6. Replaying the full stock ledger showed stock never went negative and safety stock was never touched.
+7. On 2,000 random carts, orders split into several boxes went from 96.7% with the nearest-location approach to 11.6%. On live orders, 640 out of 645 plans were proven optimal.
+8. Splitting a hot item over 16 shards took it from 823 to 4,689 reservations per second.
+
+## 9. Bugs that only real load found
+
+Unit tests passed the whole time. These only showed up when I ran the full system under load and kills:
+
+1. The p95 latency looked like 10.5 s. nginx's own timing showed the servers were answering in about 1.4 s, and the slow part was my single-process load generator. Spreading it over 8 processes brought the reported p95 down to 1.9 s.
+2. At 500 clients nginx ran out of file handles and returned 500 errors. I raised its limit.
+3. A server restarting mid-sale re-ran schema setup, which took table locks and deadlocked live checkouts. Now it checks a version number first and skips setup.
+4. CI installed a newer library version than my machine had and crashed. I pinned every dependency.
+5. A killed container doesn't refuse connections; it just goes silent, so nginx waited 60 seconds. I cut that to 1 second to connect and 5 to reply.
+6. A server dying right after claiming an idempotency key left retries waiting forever. That is why retries can now take over a stale key.
+7. The money check caught a server whose lease had run out refunding an order that the other server had already confirmed. Now a refund only happens after winning the move to `FAILED`.
+
+## 10. What is missing and what I'd do next
+
+If I had another week, in this order:
+
+1. Give Postgres a synchronous standby with automatic failover, since it is the one thing that can stop the whole sale.
+2. Close a small gap in refunds. If a server dies right after marking an order failed but before sending the refund, the customer stays charged. A `REFUND_PENDING` step that recovery retries would fix it.
+3. Put auth on the admin resharding route and send stuck-payment alerts to a pager instead of just logs.
+4. Use real road distance, carrier rates and per-item prices.
+5. Merge shards back together once a sale cools down.

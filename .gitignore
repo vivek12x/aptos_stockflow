@@ -3,3 +3,7 @@ __pycache__/
 *.pyc
 PLAN.md
 harness/out/
+.DS_Store
+__pycache__/
+.pytest_cache/
+__MACOSX/
