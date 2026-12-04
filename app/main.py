@@ -3,7 +3,9 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from app.api.checkout import router as checkout
 from app.api.reservations import router as reservations
+from app.payments import HttpProvider
 from app.store.db import open_pool
 from app.workers.sweeper import sweeper_loop
 
@@ -11,6 +13,7 @@ from app.workers.sweeper import sweeper_loop
 @asynccontextmanager
 async def lifespan(app):
     app.state.pool = await open_pool()
+    app.state.provider = HttpProvider()
     sweeper = asyncio.create_task(sweeper_loop(app.state.pool))
     yield
     sweeper.cancel()
@@ -19,6 +22,7 @@ async def lifespan(app):
 
 app = FastAPI(lifespan=lifespan)
 app.include_router(reservations)
+app.include_router(checkout)
 
 
 @app.get("/health")
