@@ -35,7 +35,8 @@ async def call(http, log, path, body):
                 code, text = r.status_code, r.text
             except httpx.HTTPError as e:
                 code, text = 0, repr(e)
-        if code not in (0, 502, 503) or tries == RETRIES:
+        # 202 IN_PROGRESS = first call still running (or its server died): ask again with the same key
+        if (code not in (0, 502, 503, 504) and '"IN_PROGRESS"' not in text) or tries == RETRIES:
             break
         tries += 1
         await asyncio.sleep(0.5)

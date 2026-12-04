@@ -211,3 +211,54 @@ def test_provider_down_backs_off_and_is_flagged_stuck(db):
     assert [int(w) for w in waits] == [2, 4, 8]
     assert len(stuck) == 1
     assert stock("A", "W1") == (9, 1, 0)  # still held while unresolved
+
+
+def test_retry_takes_over_key_whose_first_call_died_before_creating_anything(db):
+    import app.idempotency as idem
+    db("W1", 12.9, 77.6, {"A": (10, 1)})
+
+    async def go():
+        p = await open_pool(TEST_URL)
+
+        async def dying(_):
+            raise Crash()  # replica dies before reserving anything
+        try:
+            await idempotent(p, "k-r", "reservations", {"x": 1}, dying)
+        except Crash:
+            pass
+        async with p.connection() as c:  # the key is now old enough to count as abandoned
+            await c.execute("UPDATE idempotency_keys SET created_at = now() - interval '1 minute'")
+
+        async def work(ref):
+            return 201, await reserve(p, 12.9, 77.6, [{"sku": "A", "qty": 1}], res_id=ref)
+        a, b = await asyncio.gather(idempotent(p, "k-r", "reservations", {"x": 1}, work),
+                                    idempotent(p, "k-r", "reservations", {"x": 1}, work))
+        await p.close()
+        return a, b
+    a, b = run(go())
+    assert a.status_code == b.status_code == 201 and a.body == b.body
+    assert stock("A", "W1") == (9, 1, 0)  # reserved once, not twice
+
+
+def test_retry_rebuilds_answer_when_reservation_committed_before_crash(db):
+    db("W1", 12.9, 77.6, {"A": (10, 1)})
+
+    async def go():
+        p = await open_pool(TEST_URL)
+
+        async def dies_after_commit(ref):
+            await reserve(p, 12.9, 77.6, [{"sku": "A", "qty": 2}], res_id=ref)
+            raise Crash()
+        try:
+            await idempotent(p, "k-c", "reservations", {"x": 1}, dies_after_commit)
+        except Crash:
+            pass
+
+        async def never(_):
+            raise AssertionError("must not reserve again")
+        r = await idempotent(p, "k-c", "reservations", {"x": 1}, never)
+        await p.close()
+        return r
+    r = run(go())
+    assert r.status_code == 201 and json.loads(r.body)["plan"] == {"W1": {"A": 2}}
+    assert stock("A", "W1") == (8, 2, 0)

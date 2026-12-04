@@ -10,7 +10,8 @@ from harness.common import API, DB, OUT
 
 def main(n=500):
     log = [json.loads(l) for l in (OUT / "requests.jsonl").read_text().splitlines() if l]
-    sample = random.Random(7).sample([x for x in log if x["code"] in (201, 202, 402, 409)], n)
+    sample = random.Random(7).sample([x for x in log if x["code"] in (201, 202, 402, 409)
+                                      and '"IN_PROGRESS"' not in x["resp"]], n)  # IN_PROGRESS was never final
     count = lambda: psycopg.connect(DB).execute(
         "SELECT (SELECT count(*) FROM orders), (SELECT count(*) FROM reservations)").fetchone()
     before = count()

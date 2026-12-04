@@ -13,6 +13,10 @@ wrong or missing, the toy-shop version, what changed, and how it was checked.
 | 6 | Live dashboard | `http://localhost:8080/dashboard` shows servers, stock and orders every second |
 | 7 | Harsher kill test | random kills 3 times, then both servers killed at once |
 | 8 | One-command run and CI | `./run_all.sh`, GitHub Actions on every push |
+| 9 | Deadlocks when a server restarted mid-sale | schema setup skipped when already applied |
+| 10 | CI failed while local tests passed | every dependency pinned to the exact version |
+| 11 | Requests hung 60 s after a server was killed | fail over in 1 s; run with a kill 201 s → 18 s |
+| 12 | Retries stuck when a server died mid-reservation | a retry takes over the abandoned key |
 
 ---
 
@@ -136,3 +140,64 @@ replay test covers requests from both waves. `MODE=single` (the default) is the 
   hard kill test and uploads the logs.
 - The tests read `TEST_DATABASE_URL` and the hot-item benchmark reads `BENCH_DB`, so both work
   against any Postgres.
+
+## 9. Deadlocks when a server restarted mid-sale
+
+**Toy shop:** every time a shopkeeper woke up, they rearranged the shelf labels before serving
+anyone, even if the labels were already right. While they did it, nobody could touch those shelves.
+
+**What was wrong:** the hard kill test produced 4 HTTP 500s, all `deadlock detected`. Each server
+ran the full schema setup at start-up. `ALTER TABLE ... IF NOT EXISTS` and
+`CREATE INDEX IF NOT EXISTS` still take table-wide locks even when there is nothing to do, and
+those locks collided with live checkouts.
+
+**What changed:** a `schema_meta` table records the schema version. A starting server runs the
+setup only if the version does not match (`SCHEMA_VERSION` in `app/store/db.py`).
+
+## 10. CI failed while local tests passed
+
+**Toy shop:** the recipe said "flour" but not which brand, and the other kitchen's flour
+behaved differently.
+
+**What was wrong:** `requirements.txt` pinned only the 7 main packages. GitHub resolved a newer
+`opentelemetry-api` than this machine had, and FastAPI crashed inside its own telemetry code.
+
+**What changed:** every dependency is pinned to the exact version that passes locally
+(matplotlib, which only the benchmark uses, stays in `requirements-harness.txt`). Checked in a
+fresh environment built from the file alone: 32 tests passed.
+
+## 11. Requests hung after a server was killed
+
+**Toy shop:** when a shopkeeper fainted, the doorman kept knocking on their door for a whole
+minute before trying the other one.
+
+**What was wrong:** a killed container does not refuse connections; it goes silent. nginx waited
+its default 60 s to connect, and requests already sent to the dead server waited 60 s for a
+reply. The first wave of shoppers after a kill had p95 = 60 s.
+
+**What changed:** `proxy_connect_timeout 1s` and `proxy_read_timeout 10s` in `nginx.conf`. To
+keep every legitimate answer under 10 s, a retry now waits up to 8 s (was 30 s) for the first
+call, then answers `IN_PROGRESS`; the load generator, like a real client, asks again with the
+same key. A 10 s nginx fail window was also tried and was slower, so it stays at 1 s.
+
+**Result:** 3,000 shoppers with api-1 killed one second in: 201 s → 18 s, every request
+completed.
+
+## 12. Retries stuck when a server died mid-reservation
+
+**Toy shop:** a kid's ticket was marked "being handled" by a shopkeeper who fainted before
+writing anything down. Every time the kid asked, they were told "still being handled", forever.
+
+**What was wrong:** if a server died after claiming an idempotency key but before creating the
+reservation or order, the key stayed `IN_PROGRESS` for good. The hard kill test's replay step hung
+for 28 minutes on such keys.
+
+**What changed** (`app/idempotency.py`):
+
+- If the reservation was committed before the crash, a retry rebuilds the answer from it.
+- If nothing was created and the key is over 10 s old, a retry claims it with one guarded
+  `UPDATE` (only one retry can win) and does the work.
+- The replay check skips recorded `IN_PROGRESS` answers, because they were never final.
+
+**Checked by:** two new tests (a retry takes over and reserves exactly once; a retry after a
+committed reservation returns it without reserving again) and the hard kill test below.

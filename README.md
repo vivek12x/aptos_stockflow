@@ -129,11 +129,13 @@ added a live screen, and made both shopkeepers faint at once. Details:
 `http://localhost:8080/dashboard` shows, every second, which servers are alive, the stock on the
 shelves, held and sold, orders by step, and any payments that need a person.
 
-During a sale, both servers up:
+During a synthetic sale of about 5,000 shoppers, both servers up. Most stock is already sold,
+and 47 orders are waiting for the payment provider to confirm:
 
 ![dashboard during a sale](docs/charts/dashboard_live.png)
 
-Right after `kill -9` on api-1:
+One minute after `kill -9` on api-1, with shoppers still arriving. api-2 kept serving, and all
+47 unconfirmed payments were resolved without api-1:
 
 ![dashboard with api-1 down](docs/charts/dashboard_kill.png)
 
