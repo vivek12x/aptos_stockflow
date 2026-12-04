@@ -58,11 +58,12 @@ async def _release(pool, oid, frm, to, payment_status):
     async with pool.connection() as conn, conn.transaction():
         cur = conn.cursor()
         if not await _step(cur, oid, frm, to, payment_status=payment_status):
-            return
+            return False
         await cur.execute("SELECT reservation_id FROM orders WHERE id = %s", (oid,))
         rid = (await cur.fetchone())[0]
         await release_lines(cur, [rid], "release")
         await cur.execute("UPDATE reservations SET status = 'RELEASED' WHERE id = %s", (rid,))
+    return True
 
 
 class _SwapFailed(Exception):
@@ -131,8 +132,10 @@ async def _allocate(pool, provider, oid):
                 return
             except RuntimeError:
                 break
-    await provider.refund(str(oid))
-    await _release(pool, oid, PAID, FAILED, "REFUNDED")
+    # refund only if we won PAID -> FAILED: another replica may already have confirmed this order
+    # shortcut: a crash between this commit and the refund leaves a charged FAILED order; add a refund retry worker if seen
+    if await _release(pool, oid, PAID, FAILED, "REFUNDED"):
+        await provider.refund(str(oid))
 
 
 class _Moved(Exception):

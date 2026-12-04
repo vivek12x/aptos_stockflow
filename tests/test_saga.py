@@ -121,3 +121,20 @@ def test_http_client_against_mock_provider(monkeypatch):
         return first, again, s1, s2
     assert run(go()) == ("CHARGED", "CHARGED", "CHARGED", "NOT_CHARGED")
     assert len(mock.charges) == 1
+
+
+def test_stale_owner_never_refunds_an_order_another_replica_confirmed(db):
+    """Lease expired, recovery confirmed the order; the old owner wakes up in _allocate."""
+    from app.saga import _allocate
+    db("W1", 12.9, 77.6, {"A": (10, 1)})
+    prov = FakeProvider("CHARGED")
+    o = checkout(prov)
+    assert o["status"] == "CONFIRMED"
+
+    async def stale():
+        p = await open_pool(TEST_URL)
+        await _allocate(p, prov, o["order_id"])
+        await p.close()
+    run(stale())
+    assert o["order_id"] in prov.charged  # not refunded
+    assert stock("A", "W1") == (8, 0, 2)
