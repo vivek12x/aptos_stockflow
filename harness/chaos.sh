@@ -16,3 +16,5 @@ $PY -m harness.replay_keys
 echo ">>> restart api-1"; docker start api-1
 left=$(( 360 - ($(date +%s) - start) ))
 $PY -m harness.invariant_check --wait-reserved $(( left > 0 ? left : 0 ))
+$PY -m harness.history_check
+$PY -m harness.alloc_bench --sale

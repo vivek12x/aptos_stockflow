@@ -8,7 +8,8 @@ import uuid
 from app.engine.saga import (ALLOCATED, CONFIRMED, FAILED, PAID, PAYMENT_DECLINED,
                              PAYMENT_PENDING, PAYMENT_UNKNOWN, RESERVATION_CONFIRMED, TERMINAL)
 from app.payments import PaymentUnknown, ProviderDown
-from app.store.db import move, release_lines
+from app.engine.optimizer import explain, optimise
+from app.store.db import move, release_lines, snapshot, take
 
 REPLICA = os.environ.get("REPLICA_ID", socket.gethostname())
 LEASE = "15 seconds"
@@ -64,31 +65,74 @@ async def _release(pool, oid, frm, to, payment_status):
         await cur.execute("UPDATE reservations SET status = 'RELEASED' WHERE id = %s", (rid,))
 
 
+class _SwapFailed(Exception):
+    pass
+
+
+async def _apply(cur, oid, lines, target):
+    """Turn held stock into sold stock for `target` {node: {sku: qty}}, in (sku, node) lock order.
+    Held units the target doesn't use go back to available; units it needs beyond what we hold
+    are taken from free stock with conditional updates (raises _SwapFailed if they're gone)."""
+    held = {}
+    for _, sku, node, shard, qty, *_ in lines:
+        held.setdefault((sku, node), []).append((shard, qty))
+    keys = set(held) | {(s, n) for n, ls in target.items() for s in ls}
+    for sku, node in sorted(keys):
+        need = target.get(node, {}).get(sku, 0)
+        for shard, qty in held.get((sku, node), []):
+            use = min(qty, need)
+            need -= use
+            if use and not await move(cur, sku, node, shard, 0, -use, use, "commit", oid):
+                raise RuntimeError("held stock missing")
+            if qty - use and not await move(cur, sku, node, shard, qty - use, use - qty, 0, "swap", oid):
+                raise RuntimeError("held stock missing")
+        if need and await take(cur, sku, node, need, oid, "sold", "swap") is None:
+            raise _SwapFailed()
+
+
 async def _allocate(pool, provider, oid):
-    """reserved → sold on the held shards. Can't normally fail: the stock is ours."""
-    # shortcut: commits the reservation's plan as-is; Phase 6 adds re-plan at checkout (§12.5)
+    """Re-plan with (stock we hold + stock free now); swap only if strictly better (PLAN §12.5).
+    Then reserved → sold, and store the explanation as the decision was made."""
     async with pool.connection() as conn:
-        try:
-            async with conn.transaction():
-                cur = conn.cursor()
-                await cur.execute(
-                    """SELECT l.reservation_id, l.sku, l.node_id, l.shard_no, l.qty
-                         FROM orders o JOIN reservation_lines l ON l.reservation_id = o.reservation_id
-                        WHERE o.id = %s ORDER BY l.sku, l.node_id, l.shard_no""", (oid,))
-                lines, alloc = await cur.fetchall(), {}
-                for rid, sku, node, shard, qty in lines:
-                    if not await move(cur, sku, node, shard, 0, -qty, qty, "commit", oid):
-                        raise RuntimeError("held stock missing")
-                    alloc.setdefault(node, []).append({"sku": sku, "qty": qty})
-                if not await _step(cur, oid, PAID, ALLOCATED, allocation=alloc):
-                    raise _Moved()
-                await cur.execute("UPDATE reservations SET status = 'COMMITTED' WHERE id = %s",
-                                  (lines[0][0],))
-        except _Moved:
-            return
-        except RuntimeError:
-            await provider.refund(str(oid))
-            await _release(pool, oid, PAID, FAILED, "REFUNDED")
+        cur = await conn.execute(
+            """SELECT l.reservation_id, l.sku, l.node_id, l.shard_no, l.qty, r.customer_lat, r.customer_lon
+                 FROM orders o JOIN reservation_lines l ON l.reservation_id = o.reservation_id
+                 JOIN reservations r ON r.id = o.reservation_id
+                WHERE o.id = %s""", (oid,))
+        lines = await cur.fetchall()
+        mine, demand = {}, {}
+        for _, sku, node, _, qty, *_ in lines:
+            mine.setdefault(node, {})[sku] = mine.get(node, {}).get(sku, 0) + qty
+            demand[sku] = demand.get(sku, 0) + qty
+        lat, lon = lines[0][5], lines[0][6]
+        stock, dist, safety = await snapshot(conn, lat, lon, demand, mine)
+        best = optimise(demand, stock, dist)
+        held_plan = {"nodes": sorted(mine), "assign": mine, "shipments": len(mine),
+                     "distance_km": sum(dist[n] for n in mine), "search": best["search"]}
+        better = (best["shipments"], best["distance_km"]) < (held_plan["shipments"], held_plan["distance_km"])
+        held_plan["optimal"] = best["optimal"] and not better
+
+        for plan, replanned in ([(best, True)] if better else []) + [(held_plan, False)]:
+            alloc = {n: [{"sku": s, "qty": q} for s, q in sorted(ls.items())]
+                     for n, ls in sorted(plan["assign"].items())}
+            why = {**explain(demand, stock, dist, safety, plan), "replanned_at_checkout": replanned}
+            try:
+                async with conn.transaction():
+                    cur = conn.cursor()
+                    await _apply(cur, oid, lines, plan["assign"])
+                    if not await _step(cur, oid, PAID, ALLOCATED, allocation=alloc, explanation=why):
+                        raise _Moved()
+                    await cur.execute("UPDATE reservations SET status = 'COMMITTED' WHERE id = %s",
+                                      (lines[0][0],))
+                return
+            except _SwapFailed:
+                continue  # better stock vanished: keep the plan we hold
+            except _Moved:
+                return
+            except RuntimeError:
+                break
+    await provider.refund(str(oid))
+    await _release(pool, oid, PAID, FAILED, "REFUNDED")
 
 
 class _Moved(Exception):

@@ -50,3 +50,15 @@ async def order(order_id: uuid.UUID, request: Request):
     if not o:
         raise HTTPException(404)
     return o
+
+
+@router.get("/orders/{order_id}/allocation/explain")
+async def explain_allocation(order_id: uuid.UUID, request: Request):
+    async with request.app.state.pool.connection() as conn:
+        cur = await conn.execute("SELECT explanation FROM orders WHERE id = %s", (order_id,))
+        row = await cur.fetchone()
+    if not row:
+        raise HTTPException(404)
+    if row[0] is None:
+        raise HTTPException(409, "order not allocated yet")
+    return {"order_id": str(order_id), **row[0]}

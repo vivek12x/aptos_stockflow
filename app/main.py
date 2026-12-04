@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from app.api.admin import router as admin
 from app.api.checkout import router as checkout
 from app.api.reservations import router as reservations
 from app.payments import HttpProvider
@@ -26,6 +27,7 @@ async def lifespan(app):
 app = FastAPI(lifespan=lifespan)
 app.include_router(reservations)
 app.include_router(checkout)
+app.include_router(admin)
 
 
 @app.get("/health")

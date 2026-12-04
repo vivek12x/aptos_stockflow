@@ -6,13 +6,12 @@ import psycopg
 
 from harness.common import DB
 
-SEED = int(sys.argv[1]) if len(sys.argv) > 1 else 42
 SKUS = [f"SKU{i:02d}" for i in range(50)]
 CITIES = [(28.61, 77.21), (19.08, 72.88), (12.97, 77.59), (13.08, 80.27), (22.57, 88.36)]  # W1..W5
 
 
 def main():
-    rng = random.Random(SEED)
+    rng = random.Random(int(sys.argv[1]) if len(sys.argv) > 1 else 42)
     nodes = [(f"W{i+1}", "warehouse", lat, lon) for i, (lat, lon) in enumerate(CITIES)]
     for i in range(200):
         lat, lon = rng.choice(CITIES)
