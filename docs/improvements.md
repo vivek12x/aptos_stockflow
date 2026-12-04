@@ -17,6 +17,8 @@ wrong or missing, the toy-shop version, what changed, and how it was checked.
 | 10 | CI failed while local tests passed | every dependency pinned to the exact version |
 | 11 | Requests hung 60 s after a server was killed | fail over in 1 s; run with a kill 201 s → 18 s |
 | 12 | Retries stuck when a server died mid-reservation | a retry takes over the abandoned key |
+| 13 | Money reconciliation, durable payment provider | every finished order checked against the provider, provider killed mid-sale |
+| 14 | Hot items in the main sale | 3 headline items auto-sharded during the real kill test |
 
 ---
 
@@ -178,9 +180,9 @@ minute before trying the other one.
 its default 60 s to connect, and requests already sent to the dead server waited 60 s for a
 reply. The first wave of shoppers after a kill had p95 = 60 s.
 
-**What changed:** `proxy_connect_timeout 1s` and `proxy_read_timeout 10s` in `nginx.conf`. To
-keep every legitimate answer under 10 s, a retry now waits up to 8 s (was 30 s) for the first
-call, then answers `IN_PROGRESS`; the load generator, like a real client, asks again with the
+**What changed:** `proxy_connect_timeout 1s` and `proxy_read_timeout 5s` in `nginx.conf` (first
+10 s, then halved). To keep every legitimate answer under 5 s, a retry now waits up to 4 s (was
+30 s) for the first call, then answers `IN_PROGRESS`; the load generator, like a real client, asks again with the
 same key. A 10 s nginx fail window was also tried and was slower, so it stays at 1 s.
 
 **Result:** 3,000 shoppers with api-1 killed one second in: 201 s → 18 s, every request
@@ -204,3 +206,40 @@ for 28 minutes on such keys.
 
 **Checked by:** two new tests (a retry takes over and reserves exactly once; a retry after a
 committed reservation returns it without reserving again) and the hard kill test below.
+
+## 13. Money reconciliation and a durable payment provider
+
+**Toy shop:** at closing time, the shop checks its notebook against the bank statement: every toy
+handed over was paid for, and nobody was charged for a toy they didn't get. And the bank keeps its
+records even if its lights go out.
+
+**What was wrong:** the mock provider kept charges in memory. If it restarted, a status query would
+say "not charged" for a card that was charged, and recovery would release stock for a paid order.
+Nothing checked that orders and payments agreed.
+
+**What changed:**
+
+- The mock provider stores charges in SQLite on a Docker volume, like a real provider would.
+- `invariant_check.py --money` asks the provider about every finished order: every `CONFIRMED`
+  order must be charged, and every declined or failed one must not be (or must be refunded).
+- `MODE=hard` now also kills the payment provider mid-sale.
+
+## 14. Hot items in the main sale
+
+**Toy shop:** the busy-shelf helper was only ever tested in a practice room. Now the real sale has
+three headline toys that 40% of kids want.
+
+**What changed:** the generator adds `HOT1`, `HOT2` and `HOT3` (60 units at each warehouse), and
+40% of shoppers want one. During the kill test the hot-item detector splits all three into 8
+shards on its own, and the run reports it.
+
+## Known limits
+
+- Requests already sent to a server when it is killed wait up to 5 s before nginx retries them
+  elsewhere.
+- One flat unit price; straight-line distance.
+- Exact allocation up to 4 shipments and 20,000 search steps; past that, a fallback marked
+  `optimal: false`.
+- One Postgres instance; no auth on the admin route.
+- Shards are never merged back after a sale.
+- Stuck-payment alerts go to logs and `/metrics`, not a pager.

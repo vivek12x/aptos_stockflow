@@ -103,7 +103,9 @@ Stack: Python 3.12, FastAPI, psycopg 3, Postgres 16, nginx, Docker Compose, pyte
 
 ## Extra things we implemented
 
-Added after the planned phases. Full write-up: [`docs/improvements.md`](docs/improvements.md).
+Added after the planned phases. Full write-up, including known limits:
+[`docs/improvements.md`](docs/improvements.md). Design reasoning and trade-offs:
+[`docs/design.md`](docs/design.md).
 
 - **Live dashboard** at `/dashboard`: server liveness, stock, orders and stuck payments, updated
   every second.
@@ -111,8 +113,12 @@ Added after the planned phases. Full write-up: [`docs/improvements.md`](docs/imp
 - **Exact allocation over every location** (branch and bound): 640 of 645 live orders proven
   optimal, and an instant "out of stock" answer.
 - **Growing retry delay** for unresolved payments (2, 4, 8 … 300 s), with an alert after 5 minutes.
-- **Harsher kill test**: random kills three times, then both servers killed at once.
+- **Harsher kill test**: random kills three times, the payment provider killed, then both servers
+  killed at once.
 - **Fast failover**: nginx gives up on a dead server in 1 s instead of 60 s.
+- **Money reconciliation**: every finished order is checked against the payment provider, which
+  is now durable and is also killed in the hard test.
+- **Hot items in the real sale**: three headline items are auto-sharded during the kill test.
 - **Abandoned-key takeover**: a retry finishes a request whose server died before saving anything.
 - **Latency fix**: found that the slow p95 came from the load generator; p95 10.5 s → 1.9 s.
 - **Bugs found and fixed under load**: nginx file-handle limit (500 errors), deadlocks from

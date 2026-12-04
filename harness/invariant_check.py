@@ -2,9 +2,10 @@
 import sys
 import time
 
+import httpx
 import psycopg
 
-from harness.common import DB
+from harness.common import DB, PAYMENTS
 
 CHECKS = {
     "sold + reserved + available = initial, per SKU and node": """
@@ -27,6 +28,21 @@ CHECKS = {
 }
 
 
+def check_money(c):
+    """Every confirmed order was charged; every declined/failed order was not (or was refunded)."""
+    bad = []
+    with httpx.Client(base_url=PAYMENTS, timeout=10) as http:
+        for oid, step in c.execute("SELECT id, step FROM orders WHERE step IN "
+                                   "('CONFIRMED','PAYMENT_DECLINED','FAILED')").fetchall():
+            r = http.get(f"/charges/{oid}")
+            status = r.json().get("status") if r.status_code == 200 else "NOT_FOUND"
+            if (step == "CONFIRMED") != (status == "CHARGED"):
+                bad.append((str(oid), step, status))
+    print(f"{'PASS' if not bad else 'FAIL'}  money: provider agrees with every finished order"
+          + (f"  e.g. {bad[:3]}" if bad else ""))
+    return not bad
+
+
 def main():
     wait = int(sys.argv[sys.argv.index("--wait-reserved") + 1]) if "--wait-reserved" in sys.argv else None
     ok = True
@@ -41,7 +57,12 @@ def main():
                 time.sleep(5)
             print(f"{'PASS' if not r else 'FAIL'}  reserved = 0 within {wait}s (now {r})")
             ok &= not r
+        if "--money" in sys.argv:
+            ok &= check_money(c)
         print(c.execute("""SELECT step, count(*) FROM orders GROUP BY 1 ORDER BY 1""").fetchall())
+        sharded = c.execute("""SELECT sku, max(shard_no) FROM stock_shards GROUP BY 1
+                                HAVING max(shard_no) > 1 ORDER BY 1""").fetchall()
+        print(f"auto-sharded hot SKUs: {sharded or 'none'}")
     sys.exit(0 if ok else 1)
 
 

@@ -13,7 +13,7 @@ from collections import Counter
 import httpx
 
 from harness.common import API, OUT
-from harness.generator import CITIES, SKUS
+from harness.generator import CITIES, HOT_SKUS, SKUS
 
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 5000
 IN_FLIGHT = 500
@@ -49,6 +49,8 @@ async def shopper(http, log, rng):
     lat, lon = rng.choice(CITIES)
     cart = {"customer": {"lat": lat + rng.uniform(-2, 2), "lon": lon + rng.uniform(-2, 2)},
             "lines": [{"sku": s, "qty": 1} for s in rng.sample(SKUS, rng.choice([1, 1, 2, 3]))]}
+    if rng.random() < 0.4:  # 40% of shoppers want a headline item
+        cart["lines"][0] = {"sku": rng.choice(HOT_SKUS), "qty": 1}
     r = rng.random()
     if r < 0.85:
         await call(http, log, "/checkout", cart)

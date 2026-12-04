@@ -10,7 +10,7 @@ from fastapi.responses import Response
 
 from app.engine.saga import TERMINAL, http_code
 
-WAIT_SECONDS = 8  # then answer IN_PROGRESS and let the client retry; must stay below nginx read timeout
+WAIT_SECONDS = 4  # then answer IN_PROGRESS and let the client retry; must stay below nginx read timeout
 # a first call that created nothing in this long has died (a reservation commits in well under 1 s)
 STALE_SECONDS = 10
 

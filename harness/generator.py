@@ -7,6 +7,7 @@ import psycopg
 from harness.common import DB
 
 SKUS = [f"SKU{i:02d}" for i in range(50)]
+HOT_SKUS = ["HOT1", "HOT2", "HOT3"]  # flash-sale headliners: 60 units at each warehouse
 CITIES = [(28.61, 77.21), (19.08, 72.88), (12.97, 77.59), (13.08, 80.27), (22.57, 88.36)]  # W1..W5
 
 
@@ -25,6 +26,9 @@ def main():
         for s in rng.sample(nodes[5:], 8):
             rows.append((sku, s[0], 1, rng.randint(1, 2)))
             rows.append((sku, s[0], 0, rng.randint(1, 2)))  # store safety stock
+    for sku in HOT_SKUS:
+        for w in nodes[:5]:
+            rows.append((sku, w[0], 1, 60))
     with psycopg.connect(DB, autocommit=True) as c:
         c.execute("TRUNCATE stock_ledger, idempotency_keys, orders, reservation_lines, reservations, "
                   "stock_shards, nodes")
@@ -37,7 +41,7 @@ def main():
                            SELECT sku, node_id, x.shard, 0, 0, 0, 0 FROM (SELECT DISTINCT sku, node_id FROM stock_shards) k
                            CROSS JOIN (VALUES (0), (1)) x(shard) ON CONFLICT DO NOTHING""")
         sellable = c.execute("SELECT sum(initial) FROM stock_shards WHERE shard_no >= 1").fetchone()[0]
-    print(f"seeded {len(nodes)} nodes, {len(SKUS)} SKUs, {sellable} sellable units")
+    print(f"seeded {len(nodes)} nodes, {len(SKUS) + len(HOT_SKUS)} SKUs ({len(HOT_SKUS)} hot), {sellable} sellable units")
 
 
 if __name__ == "__main__":
