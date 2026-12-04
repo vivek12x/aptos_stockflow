@@ -1,11 +1,11 @@
 import uuid
 
 from fastapi import APIRouter, Header, HTTPException, Request
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
 from app.api.reservations import Customer, Line
 from app.engine.saga import http_code
+from app.idempotency import idempotent
 from app.saga import ReservationExpired, advance, get_order, start
 from app.store.db import OutOfStock, reserve
 
@@ -28,18 +28,20 @@ class CheckoutBody(BaseModel):
 @router.post("/checkout")
 async def checkout(body: CheckoutBody, request: Request,
                    idempotency_key: str = Header(min_length=1, max_length=200)):
-    # shortcut: key required but not yet deduplicated; Phase 4 adds the idempotency table
     pool, provider = request.app.state.pool, request.app.state.provider
-    try:
-        rid = body.reservation_id or (await reserve(
-            pool, body.customer.lat, body.customer.lon,
-            [l.model_dump() for l in body.lines]))["reservation_id"]
-        order = await advance(pool, provider, await start(pool, rid))
-    except OutOfStock:
-        return JSONResponse({"error": "OUT_OF_STOCK"}, status_code=409)
-    except ReservationExpired:
-        return JSONResponse({"error": "RESERVATION_EXPIRED"}, status_code=409)
-    return JSONResponse(order, status_code=http_code(order["status"]))
+
+    async def work(oid):
+        try:
+            rid = body.reservation_id or (await reserve(
+                pool, body.customer.lat, body.customer.lon,
+                [l.model_dump() for l in body.lines]))["reservation_id"]
+            order = await advance(pool, provider, await start(pool, rid, oid))
+        except OutOfStock:
+            return 409, {"error": "OUT_OF_STOCK"}
+        except ReservationExpired:
+            return 409, {"error": "RESERVATION_EXPIRED"}
+        return http_code(order["status"]), order
+    return await idempotent(pool, idempotency_key, "checkout", body.model_dump(mode="json"), work)
 
 
 @router.get("/orders/{order_id}")

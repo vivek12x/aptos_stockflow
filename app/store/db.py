@@ -56,12 +56,12 @@ async def plan_for(conn, lat, lon, demand):
     return optimise(demand, stock, dist)
 
 
-async def reserve(pool, lat, lon, lines, tries=3):
+async def reserve(pool, lat, lon, lines, tries=3, res_id=None):
     """Reserve a cart at the optimiser's nodes. Raises OutOfStock after `tries` lost races."""
     demand = {}
     for line in lines:
         demand[line["sku"]] = demand.get(line["sku"], 0) + line["qty"]
-    res_id = uuid.uuid4()
+    res_id = res_id or uuid.uuid4()
     for _ in range(tries):
         async with pool.connection() as conn:
             plan = await plan_for(conn, lat, lon, demand)

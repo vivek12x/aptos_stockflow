@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
   status        TEXT NOT NULL CHECK (status IN ('IN_PROGRESS','DONE')),
   order_id      UUID,
   response_code INT,
-  response_body JSONB,
+  response_body TEXT,                -- exact bytes, so replays are byte-identical
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 

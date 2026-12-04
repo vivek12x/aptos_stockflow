@@ -32,9 +32,9 @@ async def _step(cur, oid, frm, to, **fields):
     return cur.rowcount == 1
 
 
-async def start(pool, reservation_id):
+async def start(pool, reservation_id, oid=None):
     """HELD → CHECKOUT (the sweeper can no longer expire it) and create the order, in one tx."""
-    oid = uuid.uuid4()
+    oid = oid or uuid.uuid4()
     async with pool.connection() as conn, conn.transaction():
         cur = conn.cursor()
         await cur.execute(
